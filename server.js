@@ -13,22 +13,61 @@ const PORT = process.env.PORT || 10000;
 const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), "data");
 const GH_TOKEN = process.env.GH_TOKEN || "";
 const GH_REPO = process.env.GH_REPO || ""; // "owner/repo"
-const MAX_BODY = 2 * 1024 * 1024; // 2 MB per board document
-const MIN_CODE_LEN = 8;
+const GH_API = process.env.GH_API_BASE || "https://api.github.com";
+// Cap kept under GitHub's 1 MB Contents-API read limit so a stored board
+// is always readable back after a restart (Codex review finding 5).
+const MAX_BODY = 900 * 1024;
+const MAX_STORED = 950 * 1024;
+const CACHE_MAX = 300; // LRU cap on cached boards (finding 4)
 
 function boardKey(code) {
   return crypto.createHash("sha256").update(code, "utf8").digest("hex");
 }
 
+// Code policy (finding 1): at least 14 chars, at least 3 dash-separated
+// parts, at least 4 digits. The app generates word-word-word-#### codes.
 function validCode(code) {
-  return typeof code === "string" && code.length >= MIN_CODE_LEN && code.length <= 128;
+  if (typeof code !== "string" || code.length < 14 || code.length > 128) return false;
+  const parts = code.split("-");
+  if (parts.length < 3) return false;
+  const digits = (code.match(/\d/g) || []).length;
+  return digits >= 4;
 }
 
 // ---------- stores ----------
-const memCache = new Map(); // key -> {version, updatedAt, doc}
+const memCache = new Map(); // key -> {version, updatedAt, doc}; LRU-ordered
+
+function cacheGet(key) {
+  const v = memCache.get(key);
+  if (v !== undefined) {
+    memCache.delete(key);
+    memCache.set(key, v);
+  }
+  return v;
+}
+function cacheSet(key, value) {
+  memCache.delete(key);
+  memCache.set(key, value);
+  while (memCache.size > CACHE_MAX) {
+    memCache.delete(memCache.keys().next().value);
+  }
+}
+
+// Per-key write queue: serializes the read-check-write cycle per board so
+// two saves for the same family cannot interleave (finding 3).
+const writeQueues = new Map();
+function enqueueWrite(key, fn) {
+  const prev = writeQueues.get(key) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  writeQueues.set(key, next);
+  next.finally(() => {
+    if (writeQueues.get(key) === next) writeQueues.delete(key);
+  });
+  return next;
+}
 
 async function ghRequest(method, urlPath, body) {
-  const res = await fetch(`https://api.github.com/repos/${GH_REPO}/contents/${urlPath}`, {
+  const res = await fetch(`${GH_API}/repos/${GH_REPO}/contents/${urlPath}`, {
     method,
     headers: {
       Authorization: `Bearer ${GH_TOKEN}`,
@@ -42,12 +81,14 @@ async function ghRequest(method, urlPath, body) {
 }
 
 async function storeGet(key) {
-  if (memCache.has(key)) return memCache.get(key);
+  const cached = cacheGet(key);
+  if (cached) return cached;
   let record = null;
   if (GH_TOKEN && GH_REPO) {
     const res = await ghRequest("GET", `boards/${key}.json`);
     if (res.status === 200) {
       const data = await res.json();
+      if (!data.content) throw new Error("github content missing (file too large?)");
       const text = Buffer.from(data.content, "base64").toString("utf8");
       record = JSON.parse(text);
       record._sha = data.sha;
@@ -56,37 +97,48 @@ async function storeGet(key) {
     const file = path.join(DATA_DIR, `${key}.json`);
     if (fs.existsSync(file)) record = JSON.parse(fs.readFileSync(file, "utf8"));
   }
-  if (record) memCache.set(key, record);
+  if (record) cacheSet(key, record);
   return record;
 }
 
+// Persist FIRST, cache only on success (finding 2): a failed write must
+// never become the served copy, and any doubt invalidates the cache so the
+// next read goes back to the store of record.
 async function storePut(key, record) {
-  memCache.set(key, record);
   const payload = JSON.stringify({
     version: record.version,
     updatedAt: record.updatedAt,
     doc: record.doc,
   });
-  if (GH_TOKEN && GH_REPO) {
-    const body = {
-      message: `board update v${record.version}`,
-      content: Buffer.from(payload, "utf8").toString("base64"),
-    };
-    if (record._sha) body.sha = record._sha;
-    const res = await ghRequest("PUT", `boards/${key}.json`, body);
-    if (res.status === 200 || res.status === 201) {
-      const data = await res.json();
-      record._sha = data.content.sha;
-    } else {
-      // Most likely a sha race: drop the cached sha so the next write re-reads.
-      delete record._sha;
-      const text = await res.text();
-      throw new Error(`github put failed ${res.status}: ${text.slice(0, 200)}`);
-    }
-  } else {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(path.join(DATA_DIR, `${key}.json`), payload);
+  if (Buffer.byteLength(payload, "utf8") > MAX_STORED) {
+    throw new Error("stored_too_large");
   }
+  try {
+    if (GH_TOKEN && GH_REPO) {
+      const body = {
+        message: `board update v${record.version}`,
+        content: Buffer.from(payload, "utf8").toString("base64"),
+      };
+      if (record._sha) body.sha = record._sha;
+      const res = await ghRequest("PUT", `boards/${key}.json`, body);
+      if (res.status === 200 || res.status === 201) {
+        const data = await res.json();
+        record._sha = data.content.sha;
+      } else {
+        const text = await res.text();
+        throw new Error(`github put failed ${res.status}: ${text.slice(0, 200)}`);
+      }
+    } else {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const tmp = path.join(DATA_DIR, `${key}.json.tmp`);
+      fs.writeFileSync(tmp, payload);
+      fs.renameSync(tmp, path.join(DATA_DIR, `${key}.json`));
+    }
+  } catch (err) {
+    memCache.delete(key);
+    throw err;
+  }
+  cacheSet(key, record);
 }
 
 // ---------- http ----------
@@ -104,25 +156,42 @@ function send(res, status, obj) {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let overflow = false;
     const chunks = [];
     req.on("data", (c) => {
       size += c.length;
       if (size > MAX_BODY) {
-        reject(new Error("too_large"));
-        req.destroy();
+        overflow = true; // keep draining so the 413 can be sent cleanly
         return;
       }
       chunks.push(c);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("end", () => {
+      if (overflow) reject(new Error("too_large"));
+      else resolve(Buffer.concat(chunks).toString("utf8"));
+    });
     req.on("error", reject);
   });
 }
 
-// Simple per-IP rate limit: 120 requests / minute.
+// Simple per-IP rate limit: 120 requests / minute. Behind Render's proxy,
+// the last X-Forwarded-For entry is the one the proxy itself appended.
 const hits = new Map();
+function clientIp(req) {
+  const xff = req.headers["x-forwarded-for"];
+  if (xff) {
+    const parts = String(xff).split(",").map((s) => s.trim()).filter(Boolean);
+    if (parts.length) return parts[parts.length - 1];
+  }
+  return req.socket.remoteAddress || "?";
+}
 function rateLimited(ip) {
   const now = Date.now();
+  if (hits.size > 5000) {
+    for (const [k, v] of hits) {
+      if (!v.some((t) => now - t < 60000)) hits.delete(k);
+    }
+  }
   const arr = (hits.get(ip) || []).filter((t) => now - t < 60000);
   arr.push(now);
   hits.set(ip, arr);
@@ -136,7 +205,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === "/health") return send(res, 200, { ok: true });
     if (url.pathname !== "/v1/board") return send(res, 404, { error: "not_found" });
 
-    const ip = req.headers["x-forwarded-for"] || req.socket.remoteAddress || "?";
+    const ip = clientIp(req);
     if (rateLimited(ip)) return send(res, 429, { error: "rate_limited" });
 
     const code = req.headers["x-family-code"];
@@ -164,23 +233,28 @@ const server = http.createServer(async (req, res) => {
       if (!body || typeof body.doc !== "object" || body.doc === null)
         return send(res, 400, { error: "bad_doc" });
       const baseVersion = Number.isInteger(body.baseVersion) ? body.baseVersion : -1;
-      const current = await storeGet(key);
-      const currentVersion = current ? current.version : 0;
-      if (baseVersion !== currentVersion)
-        return send(res, 409, { error: "version_conflict", currentVersion });
-      const record = {
-        version: currentVersion + 1,
-        updatedAt: new Date().toISOString(),
-        doc: body.doc,
-        _sha: current ? current._sha : undefined,
-      };
-      await storePut(key, record);
-      return send(res, 200, { version: record.version, updatedAt: record.updatedAt });
+      // Serialized per board: version check + write happen as one step.
+      const outcome = await enqueueWrite(key, async () => {
+        const current = await storeGet(key);
+        const currentVersion = current ? current.version : 0;
+        if (baseVersion !== currentVersion)
+          return { status: 409, body: { error: "version_conflict", currentVersion } };
+        const record = {
+          version: currentVersion + 1,
+          updatedAt: new Date().toISOString(),
+          doc: body.doc,
+          _sha: current ? current._sha : undefined,
+        };
+        await storePut(key, record);
+        return { status: 200, body: { version: record.version, updatedAt: record.updatedAt } };
+      });
+      return send(res, outcome.status, outcome.body);
     }
 
     return send(res, 405, { error: "method_not_allowed" });
   } catch (err) {
-    if (err && err.message === "too_large") return send(res, 413, { error: "too_large" });
+    if (err && (err.message === "too_large" || err.message === "stored_too_large"))
+      return send(res, 413, { error: "too_large" });
     console.error(err);
     return send(res, 500, { error: "server_error" });
   }

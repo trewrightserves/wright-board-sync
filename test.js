@@ -71,11 +71,47 @@ try {
   check("other family creates own board", r.status === 200);
 
   r = await call("GET", CODE_A);
-  check("family A doc untouched by B", r.json.doc.coins === 7 && !("Sam" in r.json.doc));
+  check("family A doc untouched by B", r.json.doc.coins === 7 && Array.isArray(r.json.doc.people) && !r.json.doc.people.includes("Sam"));
+
+  r = await call("GET", "password123");
+  check("weak code -> 401", r.status === 401);
+
+  // Two saves racing on the same baseVersion: exactly one may win.
+  const race = await Promise.all([
+    call("PUT", CODE_A, { baseVersion: 2, doc: { people: ["Alex"], coins: 100 } }),
+    call("PUT", CODE_A, { baseVersion: 2, doc: { people: ["Alex"], coins: 200 } }),
+  ]);
+  const wins = race.filter((x) => x.status === 200).length;
+  const conflicts = race.filter((x) => x.status === 409).length;
+  check("concurrent saves: one win, one conflict", wins === 1 && conflicts === 1);
+
+  r = await call("GET", CODE_A);
+  check("winner persisted at v3", r.json.version === 3 && (r.json.doc.coins === 100 || r.json.doc.coins === 200));
 
   // On-disk keys are hashes, never the codes themselves.
-  const files = fs.readdirSync(tmp);
+  const files = fs.readdirSync(tmp).filter((f) => f.endsWith(".json"));
   check("stored under hashed names only", files.length === 2 && files.every((f) => /^[a-f0-9]{64}\.json$/.test(f)));
+
+  // Restart persistence: a fresh process must read what the old one wrote.
+  proc.kill();
+  await new Promise((r) => setTimeout(r, 300));
+  const proc2 = spawn("node", ["server.js"], {
+    env: { ...process.env, PORT: String(PORT), DATA_DIR: tmp, GH_TOKEN: "", GH_REPO: "" },
+    stdio: "pipe",
+  });
+  try {
+    for (let i = 0; i < 50; i++) {
+      try {
+        const h = await fetch(`${BASE}/health`);
+        if (h.ok) break;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    const after = await call("GET", CODE_A);
+    check("board survives server restart", after.status === 200 && after.json.version === 3);
+  } finally {
+    proc2.kill();
+  }
 } finally {
   proc.kill();
   fs.rmSync(tmp, { recursive: true, force: true });
