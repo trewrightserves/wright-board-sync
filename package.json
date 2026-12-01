@@ -1,0 +1,1 @@
+{"description":"Sync service for the Wright Board: stores one board document per family, keyed by a secret family sync code.","engines":{"node":">=18"},"main":"server.js","name":"wright-board-sync","private":true,"scripts":{"start":"node server.js","test":"node test.js"},"type":"module","version":"1.0.0"}
