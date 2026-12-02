@@ -198,11 +198,89 @@ function rateLimited(ip) {
   return arr.length > 120;
 }
 
+// ---------- calendar feed proxy ----------
+// Browser apps cannot fetch most calendar providers' iCal links directly
+// (Google/Outlook send no CORS headers), so the app may ask this service to
+// fetch a feed server-side. The family code header (format-checked only,
+// never stored here) keeps it from being an anonymous open proxy.
+const FEED_CACHE = new Map(); // url -> {at, text}; 5-minute TTL, capped
+const FEED_TTL = 5 * 60 * 1000;
+const FEED_MAX = 2 * 1024 * 1024;
+
+function sendText(res, status, text, contentType) {
+  res.writeHead(status, {
+    "Content-Type": contentType || "text/calendar; charset=utf-8",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "Content-Type, X-Family-Code",
+    "Access-Control-Allow-Methods": "GET, PUT, OPTIONS",
+  });
+  res.end(text);
+}
+
+function feedUrlAllowed(raw) {
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+  if (u.username || u.password) return null;
+  const host = u.hostname.toLowerCase();
+  if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) return null;
+  // Block private / loopback / link-local IP literals (SSRF guard).
+  const v4 = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    if (a === 10 || a === 127 || a === 0) return null;
+    if (a === 172 && b >= 16 && b <= 31) return null;
+    if (a === 192 && b === 168) return null;
+    if (a === 169 && b === 254) return null;
+  }
+  if (host === "::1" || host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) return null;
+  return u;
+}
+
+async function handleFeed(req, res, url) {
+  const ip = clientIp(req);
+  if (rateLimited(ip)) return send(res, 429, { error: "rate_limited" });
+  const code = req.headers["x-family-code"];
+  if (!validCode(code)) return send(res, 401, { error: "bad_code" });
+  const target = feedUrlAllowed(url.searchParams.get("url") || "");
+  if (!target) return send(res, 400, { error: "bad_url" });
+  const href = target.href;
+  const cached = FEED_CACHE.get(href);
+  if (cached && Date.now() - cached.at < FEED_TTL) {
+    return sendText(res, 200, cached.text);
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 12000);
+  try {
+    const upstream = await fetch(href, {
+      signal: ctrl.signal,
+      headers: { "User-Agent": "WrightBoard/1.0", Accept: "text/calendar, text/plain, */*" },
+    });
+    if (!upstream.ok) return send(res, 502, { error: "feed_fetch_failed", upstream: upstream.status });
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    if (buf.length > FEED_MAX) return send(res, 413, { error: "too_large" });
+    const text = buf.toString("utf8");
+    if (!text.includes("BEGIN:VCALENDAR")) return send(res, 502, { error: "not_a_calendar" });
+    FEED_CACHE.set(href, { at: Date.now(), text });
+    if (FEED_CACHE.size > 100) FEED_CACHE.delete(FEED_CACHE.keys().next().value);
+    return sendText(res, 200, text);
+  } catch {
+    return send(res, 502, { error: "feed_fetch_failed" });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     if (req.method === "OPTIONS") return send(res, 204, {});
     const url = new URL(req.url, "http://localhost");
     if (url.pathname === "/health") return send(res, 200, { ok: true });
+    if (url.pathname === "/v1/feed" && req.method === "GET") return handleFeed(req, res, url);
     if (url.pathname !== "/v1/board") return send(res, 404, { error: "not_found" });
 
     const ip = clientIp(req);
