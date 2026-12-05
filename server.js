@@ -148,7 +148,7 @@ function send(res, status, obj) {
     "Content-Type": "application/json",
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Headers": "Content-Type, X-Family-Code",
-    "Access-Control-Allow-Methods": "GET, PUT, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, PUT, POST, OPTIONS",
   });
   res.end(body);
 }
@@ -275,12 +275,72 @@ async function handleFeed(req, res, url) {
   }
 }
 
+// ---------- tester leads ----------
+// A trial start posts one lead: the tester's email plus the family code
+// just created, so the code can be emailed back as their backup. Stored
+// one file per lead under leads/, keyed by sha256(email); the plaintext
+// code lives only in that private store, same as a board doc does.
+async function leadPut(key, lead) {
+  const payload = JSON.stringify(lead);
+  if (GH_TOKEN && GH_REPO) {
+    let sha;
+    const existing = await ghRequest("GET", `leads/${key}.json`);
+    if (existing.status === 200) {
+      const d = await existing.json();
+      sha = d.sha;
+    }
+    const body = {
+      message: "tester lead",
+      content: Buffer.from(payload, "utf8").toString("base64"),
+    };
+    if (sha) body.sha = sha;
+    const res = await ghRequest("PUT", `leads/${key}.json`, body);
+    if (res.status !== 200 && res.status !== 201) {
+      const text = await res.text();
+      throw new Error(`github lead put failed ${res.status}: ${text.slice(0, 200)}`);
+    }
+  } else {
+    const dir = path.join(DATA_DIR, "leads");
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = path.join(dir, `${key}.json.tmp`);
+    fs.writeFileSync(tmp, payload);
+    fs.renameSync(tmp, path.join(dir, `${key}.json`));
+  }
+}
+
+async function handleLead(req, res) {
+  const ip = clientIp(req);
+  if (rateLimited(ip)) return send(res, 429, { error: "rate_limited" });
+  const raw = await readBody(req);
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    return send(res, 400, { error: "bad_json" });
+  }
+  const email = String((body && body.email) || "").trim().toLowerCase();
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email))
+    return send(res, 400, { error: "bad_email" });
+  if (!validCode(body && body.code)) return send(res, 401, { error: "bad_code" });
+  const lead = {
+    email,
+    name: String(body.name || "").slice(0, 80),
+    household: String(body.household || "").slice(0, 120),
+    code: body.code,
+    at: new Date().toISOString(),
+  };
+  const key = boardKey(email);
+  await enqueueWrite("lead:" + key, () => leadPut(key, lead));
+  return send(res, 200, { ok: true });
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     if (req.method === "OPTIONS") return send(res, 204, {});
     const url = new URL(req.url, "http://localhost");
     if (url.pathname === "/health") return send(res, 200, { ok: true });
     if (url.pathname === "/v1/feed" && req.method === "GET") return handleFeed(req, res, url);
+    if (url.pathname === "/v1/lead" && req.method === "POST") return handleLead(req, res);
     if (url.pathname !== "/v1/board") return send(res, 404, { error: "not_found" });
 
     const ip = clientIp(req);
