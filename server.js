@@ -147,7 +147,7 @@ function send(res, status, obj) {
   res.writeHead(status, {
     "Content-Type": "application/json",
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "Content-Type, X-Family-Code",
+    "Access-Control-Allow-Headers": "Content-Type, X-Family-Code, X-Bridge-Key",
     "Access-Control-Allow-Methods": "GET, PUT, POST, OPTIONS",
   });
   res.end(body);
@@ -334,6 +334,183 @@ async function handleLead(req, res) {
   return send(res, 200, { ok: true });
 }
 
+// ---------- intake bridge ----------
+// The bridge is Ketera's door into the MotherBoard Studio pipeline. An
+// intake agent she talks to (a Pickaxe agent with a webhook action) posts
+// one structured request per filing; Luna's sweep lists unprocessed
+// filings, turns each into a Studio request, and acks it here. Requests
+// are stored one file per filing under bridge/ in the same private store
+// as boards and leads. The bridge key is a shared secret held only in
+// this service's environment (BRIDGE_KEY) and in the intake agent's
+// action config; while it is unset the bridge routes answer 503 and the
+// rest of the service is unaffected.
+const BRIDGE_KEY = process.env.BRIDGE_KEY || "";
+const BRIDGE_AREAS = ["board", "calendar", "homeschool", "messages", "design", "other"];
+const BRIDGE_MAX_LINKS = 10;
+const BRIDGE_LIST_CAP = 50;
+
+// Constant-time key check; a length mismatch is a miss, never an error.
+function bridgeAuthed(req) {
+  const given = String(req.headers["x-bridge-key"] || "");
+  if (!BRIDGE_KEY || !given) return false;
+  const a = Buffer.from(given, "utf8");
+  const b = Buffer.from(BRIDGE_KEY, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+// Filing ids are timestamps plus random hex, so the ack route can accept
+// an id without ever letting it become a path.
+function bridgeIdValid(id) {
+  return typeof id === "string" && /^[a-z0-9-]{8,80}$/.test(id);
+}
+
+async function bridgePut(id, filing) {
+  const payload = JSON.stringify(filing);
+  if (GH_TOKEN && GH_REPO) {
+    let sha;
+    const existing = await ghRequest("GET", `bridge/${id}.json`);
+    if (existing.status === 200) {
+      const d = await existing.json();
+      sha = d.sha;
+    }
+    const body = {
+      message: "bridge filing",
+      content: Buffer.from(payload, "utf8").toString("base64"),
+    };
+    if (sha) body.sha = sha;
+    const res = await ghRequest("PUT", `bridge/${id}.json`, body);
+    if (res.status !== 200 && res.status !== 201) {
+      const text = await res.text();
+      throw new Error(`github bridge put failed ${res.status}: ${text.slice(0, 200)}`);
+    }
+  } else {
+    const dir = path.join(DATA_DIR, "bridge");
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = path.join(dir, `${id}.json.tmp`);
+    fs.writeFileSync(tmp, payload);
+    fs.renameSync(tmp, path.join(dir, `${id}.json`));
+  }
+}
+
+async function bridgeGet(id) {
+  if (GH_TOKEN && GH_REPO) {
+    const res = await ghRequest("GET", `bridge/${id}.json`);
+    if (res.status !== 200) return null;
+    const data = await res.json();
+    if (!data.content) return null;
+    return JSON.parse(Buffer.from(data.content, "base64").toString("utf8"));
+  }
+  const file = path.join(DATA_DIR, "bridge", `${id}.json`);
+  if (!fs.existsSync(file)) return null;
+  return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+// Ids of every stored filing, oldest name first. The GitHub Contents API
+// answers a directory path with an entry list; the local store reads its
+// bridge directory. Either way the sweep sees the same shape.
+async function bridgeListIds() {
+  if (GH_TOKEN && GH_REPO) {
+    const res = await ghRequest("GET", "bridge");
+    if (res.status === 404) return [];
+    if (res.status !== 200) throw new Error(`github bridge list failed ${res.status}`);
+    const entries = await res.json();
+    if (!Array.isArray(entries)) return [];
+    return entries
+      .filter((e) => e && typeof e.name === "string" && e.name.endsWith(".json"))
+      .map((e) => e.name.slice(0, -5))
+      .sort();
+  }
+  const dir = path.join(DATA_DIR, "bridge");
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir)
+    .filter((n) => n.endsWith(".json"))
+    .map((n) => n.slice(0, -5))
+    .sort();
+}
+
+async function handleBridgeCreate(req, res) {
+  const ip = clientIp(req);
+  if (rateLimited(ip)) return send(res, 429, { error: "rate_limited" });
+  if (!BRIDGE_KEY) return send(res, 503, { error: "bridge_not_configured" });
+  if (!bridgeAuthed(req)) return send(res, 401, { error: "bad_bridge_key" });
+  const raw = await readBody(req);
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    return send(res, 400, { error: "bad_json" });
+  }
+  const title = String((body && body.title) || "").trim().slice(0, 120);
+  const prompt = String((body && body.prompt) || "").trim().slice(0, 4000);
+  const area = BRIDGE_AREAS.includes(body && body.area) ? body.area : "other";
+  const from = String((body && body.from) || "").trim().slice(0, 80) || "Ketera";
+  if (!title || !prompt) return send(res, 400, { error: "missing_title_or_prompt" });
+  const links = [];
+  if (Array.isArray(body && body.links)) {
+    for (const raw of body.links.slice(0, BRIDGE_MAX_LINKS)) {
+      const s = String(raw || "").trim().slice(0, 500);
+      if (!s) continue;
+      let u;
+      try {
+        u = new URL(s);
+      } catch {
+        continue;
+      }
+      if (u.protocol === "https:" || u.protocol === "http:") links.push(s);
+    }
+  }
+  const filing = {
+    id: `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
+    at: new Date().toISOString(),
+    from,
+    title,
+    area,
+    prompt,
+    links,
+    processed: false,
+  };
+  await enqueueWrite("bridge:" + filing.id, () => bridgePut(filing.id, filing));
+  return send(res, 201, { ok: true, id: filing.id });
+}
+
+async function handleBridgeList(req, res) {
+  if (!BRIDGE_KEY) return send(res, 503, { error: "bridge_not_configured" });
+  if (!bridgeAuthed(req)) return send(res, 401, { error: "bad_bridge_key" });
+  const ids = await bridgeListIds();
+  const pending = [];
+  for (const id of ids) {
+    if (pending.length >= BRIDGE_LIST_CAP) break;
+    const filing = await bridgeGet(id);
+    if (filing && !filing.processed) pending.push(filing);
+  }
+  return send(res, 200, { ok: true, requests: pending });
+}
+
+async function handleBridgeAck(req, res) {
+  if (!BRIDGE_KEY) return send(res, 503, { error: "bridge_not_configured" });
+  if (!bridgeAuthed(req)) return send(res, 401, { error: "bad_bridge_key" });
+  const raw = await readBody(req);
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    return send(res, 400, { error: "bad_json" });
+  }
+  const id = body && body.id;
+  if (!bridgeIdValid(id)) return send(res, 400, { error: "bad_id" });
+  const outcome = await enqueueWrite("bridge:" + id, async () => {
+    const filing = await bridgeGet(id);
+    if (!filing) return { status: 404, body: { error: "no_such_filing" } };
+    filing.processed = true;
+    filing.processedAt = new Date().toISOString();
+    await bridgePut(id, filing);
+    return { status: 200, body: { ok: true } };
+  });
+  return send(res, outcome.status, outcome.body);
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     if (req.method === "OPTIONS") return send(res, 204, {});
@@ -341,6 +518,9 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === "/health") return send(res, 200, { ok: true });
     if (url.pathname === "/v1/feed" && req.method === "GET") return handleFeed(req, res, url);
     if (url.pathname === "/v1/lead" && req.method === "POST") return handleLead(req, res);
+    if (url.pathname === "/v1/request" && req.method === "POST") return handleBridgeCreate(req, res);
+    if (url.pathname === "/v1/requests" && req.method === "GET") return handleBridgeList(req, res);
+    if (url.pathname === "/v1/requests/ack" && req.method === "POST") return handleBridgeAck(req, res);
     if (url.pathname !== "/v1/board") return send(res, 404, { error: "not_found" });
 
     const ip = clientIp(req);
