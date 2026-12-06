@@ -7,6 +7,7 @@
 // Run: node test-feedback.js
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
@@ -214,6 +215,160 @@ try {
   proc2.kill();
   fs.rmSync(tmp, { recursive: true, force: true });
   fs.rmSync(tmp2, { recursive: true, force: true });
+}
+
+// Third instance: GitHub mode against a stub GitHub API (GH_API_BASE
+// points the service at it), so the GitHub storage routes run without
+// a real token or repo. The stub records every call, which lets these
+// tests prove two things the local-store tests cannot: a store that
+// fails mid-write answers 500 store_failed while the process keeps
+// serving, and the large-screenshot route uses only Git Data
+// endpoints, never the bare repo metadata read the fine-grained
+// production token cannot make (the stub 404s that read, exactly
+// like production did).
+const GH_PREFIX = "/repos/octo/data";
+const ghCalls = []; // "METHOD path" for every stub call, in order
+const ghFiles = new Map(); // contents path -> { content, sha }
+const ghBlobs = new Map(); // blob sha -> base64 content
+const ghTreeCalls = []; // bodies of POST git/trees, in order
+let ghFailTree = false; // when armed, POST git/trees answers 500
+let ghSeq = 0;
+const ghStub = http.createServer((req, res) => {
+  const p = new URL(req.url, "http://stub").pathname;
+  ghCalls.push(`${req.method} ${p}`);
+  const chunks = [];
+  req.on("data", (c) => chunks.push(c));
+  req.on("end", () => {
+    let body = null;
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    } catch {}
+    const reply = (status, obj) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    if (p === GH_PREFIX && req.method === "GET") return reply(404, { message: "Not Found" });
+    if (p === `${GH_PREFIX}/git/blobs` && req.method === "POST") {
+      const sha = `blob-${++ghSeq}`;
+      ghBlobs.set(sha, body.content);
+      return reply(201, { sha });
+    }
+    if (p === `${GH_PREFIX}/git/ref/heads/main` && req.method === "GET")
+      return reply(200, { ref: "refs/heads/main", object: { sha: "head-1", type: "commit" } });
+    if (p === `${GH_PREFIX}/git/commits/head-1` && req.method === "GET")
+      return reply(200, { sha: "head-1", tree: { sha: "tree-0" } });
+    if (p === `${GH_PREFIX}/git/trees` && req.method === "POST") {
+      if (ghFailTree) return reply(500, { message: "stub tree failure" });
+      ghTreeCalls.push(body);
+      return reply(201, { sha: `tree-${++ghSeq}` });
+    }
+    if (p === `${GH_PREFIX}/git/commits` && req.method === "POST")
+      return reply(201, { sha: `commit-${++ghSeq}` });
+    if (p === `${GH_PREFIX}/git/refs/heads/main` && req.method === "PATCH")
+      return reply(200, { ref: "refs/heads/main", object: { sha: body.sha, type: "commit" } });
+    if (p.startsWith(`${GH_PREFIX}/contents/`)) {
+      const rel = decodeURIComponent(p.slice(`${GH_PREFIX}/contents/`.length));
+      if (req.method === "GET") {
+        if (rel === "feedback") {
+          const entries = [...ghFiles.keys()]
+            .filter((k) => k.startsWith("feedback/"))
+            .map((k) => ({ name: k.slice("feedback/".length), path: k, type: "file" }));
+          return reply(200, entries);
+        }
+        const f = ghFiles.get(rel);
+        if (!f) return reply(404, { message: "Not Found" });
+        return reply(200, { content: f.content, sha: f.sha });
+      }
+      if (req.method === "PUT") {
+        const sha = `file-${++ghSeq}`;
+        ghFiles.set(rel, { content: body.content, sha });
+        return reply(201, { content: { path: rel, sha } });
+      }
+    }
+    return reply(404, { message: "stub: unhandled " + p });
+  });
+});
+
+const tmp3 = fs.mkdtempSync(path.join(os.tmpdir(), "wbfeedback-gh-"));
+const PORT3 = 18744;
+const BASE3 = `http://127.0.0.1:${PORT3}`;
+await new Promise((r) => ghStub.listen(0, "127.0.0.1", r));
+const proc3 = startServer(PORT3, tmp3, {
+  BRIDGE_KEY,
+  GH_TOKEN: "stub-token",
+  GH_REPO: "octo/data",
+  GH_API_BASE: `http://127.0.0.1:${ghStub.address().port}`,
+});
+try {
+  await waitUp(BASE3);
+
+  // A screenshot over the 1 MB Contents limit. Filler bytes are fine:
+  // the service checks only the data URL shape and stores the bytes.
+  const BIG_BYTES = Buffer.alloc(1150 * 1024, 0x5a);
+  const BIG_DATA_URL = "data:image/jpeg;base64," + BIG_BYTES.toString("base64");
+
+  // (a) The stub fails mid-write, at tree creation: the filing is a
+  // 500 store_failed, nothing about it is served as success, and the
+  // process is still alive for the next request.
+  ghFailTree = true;
+  let r = await call(BASE3, "POST", "/v1/feedback", { note: "Big shot, broken store.", screenshot: BIG_DATA_URL }, { Origin: ORIGIN });
+  check("mid-write store failure -> 500 store_failed", r.status === 500 && r.json.error === "store_failed");
+  const health = await fetch(`${BASE3}/health`);
+  check("process alive after store failure", health.ok);
+  ghFailTree = false;
+  r = await call(BASE3, "POST", "/v1/feedback", { note: "Small filing after failure.", screenshot: SHOT_DATA_URL }, { Origin: ORIGIN });
+  check("small filing succeeds after store failure", r.status === 201);
+
+  // (b) The large route, now healthy: Git Data calls in sequence, and
+  // no bare repo metadata read anywhere in the whole run.
+  const callsBefore = ghCalls.length;
+  const treesBefore = ghTreeCalls.length;
+  r = await call(BASE3, "POST", "/v1/feedback", { note: "Big shot, healthy store.", screenshot: BIG_DATA_URL }, { Origin: ORIGIN });
+  check("large filing via git data route -> 201", r.status === 201);
+  const bigId = r.json.id;
+  const routeCalls = ghCalls.slice(callsBefore);
+  const seq = [
+    `POST ${GH_PREFIX}/git/blobs`,
+    `GET ${GH_PREFIX}/git/ref/heads/main`,
+    `GET ${GH_PREFIX}/git/commits/head-1`,
+    `POST ${GH_PREFIX}/git/trees`,
+    `POST ${GH_PREFIX}/git/commits`,
+    `PATCH ${GH_PREFIX}/git/refs/heads/main`,
+  ];
+  let pos = -1;
+  let inOrder = true;
+  for (const want of seq) {
+    const idx = routeCalls.indexOf(want, pos + 1);
+    if (idx === -1) {
+      inOrder = false;
+      break;
+    }
+    pos = idx;
+  }
+  check("large route uses git data calls in order", inOrder);
+  check("no bare repo metadata read anywhere", !ghCalls.some((c) => c === `GET ${GH_PREFIX}`));
+  const treeBody = ghTreeCalls[treesBefore];
+  check(
+    "tree adds the screenshot path on the head tree",
+    !!treeBody && treeBody.base_tree === "tree-0" && treeBody.tree.length === 1 &&
+      treeBody.tree[0].path === `feedback/${bigId}.jpg` && treeBody.tree[0].type === "blob"
+  );
+  check(
+    "blob content round-trips the screenshot bytes",
+    !!treeBody && Buffer.from(ghBlobs.get(treeBody.tree[0].sha) || "", "base64").equals(BIG_BYTES)
+  );
+
+  // The metadata filing landed through the Contents API beside it, and
+  // the operator list reads it back in GitHub mode too.
+  r = await call(BASE3, "GET", "/v1/feedback", undefined, { "X-Bridge-Key": BRIDGE_KEY });
+  check(
+    "git-mode list shows the large filing",
+    r.status === 200 && r.json.feedback.some((f) => f.id === bigId && f.screenshot === `feedback/${bigId}.jpg`)
+  );
+} finally {
+  proc3.kill();
+  ghStub.close();
+  fs.rmSync(tmp3, { recursive: true, force: true });
 }
 
 console.log(failures === 0 ? "ALL FEEDBACK TESTS PASSED" : `${failures} FAILURES`);

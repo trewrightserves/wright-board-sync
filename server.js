@@ -18,6 +18,14 @@ const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), "data");
 const GH_TOKEN = process.env.GH_TOKEN || "";
 const GH_REPO = process.env.GH_REPO || ""; // "owner/repo"
 const GH_API = process.env.GH_API_BASE || "https://api.github.com";
+// Branch the Git Data calls in ghPutBinary must name explicitly. The
+// Contents API never names one (it writes to the repo's default), but
+// refs, trees, and commits are addressed by branch, so it is config
+// here with the default both repos were created with. We deliberately
+// do NOT discover it by reading repo metadata: the fine-grained store
+// token carries Contents access only, and that metadata read is
+// exactly what 404'd and crashed the first feedback deploy.
+const GH_BRANCH = process.env.GH_BRANCH || "main";
 // Cap kept under GitHub's 1 MB Contents-API read limit so a stored board
 // is always readable back after a restart (Codex review finding 5).
 const MAX_BODY = 900 * 1024;
@@ -64,9 +72,14 @@ function enqueueWrite(key, fn) {
   const prev = writeQueues.get(key) || Promise.resolve();
   const next = prev.then(fn, fn);
   writeQueues.set(key, next);
-  next.finally(() => {
+  // Cleanup observes both outcomes through .then: a bare .finally()
+  // would create a second promise that rejects whenever the write
+  // does, and an unobserved rejection crashes the process (Node's
+  // default), taking every route down with the one failed write.
+  const cleanup = () => {
     if (writeQueues.get(key) === next) writeQueues.delete(key);
-  });
+  };
+  next.then(cleanup, cleanup);
   return next;
 }
 
@@ -665,10 +678,9 @@ async function ghPutBinary(repoPath, buf, message) {
     throw new Error(`github blob create failed ${blobRes.status}: ${text.slice(0, 200)}`);
   }
   const blob = await blobRes.json();
-  const repoRes = await ghRepoRequest("GET", "");
-  if (repoRes.status !== 200) throw new Error(`github repo read failed ${repoRes.status}`);
-  const repo = await repoRes.json();
-  const branch = repo.default_branch || "main";
+  // Only Git Data endpoints from here: ref, commit, tree, commit, ref.
+  // No repo metadata read anywhere in this path (see GH_BRANCH).
+  const branch = GH_BRANCH;
   const refRes = await ghRepoRequest("GET", `git/ref/heads/${branch}`);
   if (refRes.status !== 200) throw new Error(`github ref read failed ${refRes.status}`);
   const ref = await refRes.json();
@@ -818,86 +830,112 @@ function sendFeedback(req, res, status, obj) {
 
 // POST /v1/feedback: public, origin-gated. The screenshot is stored
 // first so a filing never points at an image that failed to save.
+// The whole flow sits in one try: any store failure becomes a plain
+// 500 store_failed, never a throw. The router returns its handlers
+// without awaiting them, so a rejection escaping this function would
+// be an unhandled rejection and crash the process, board routes
+// included; that is exactly how the first version died on a >1 MB
+// screenshot whose storage path threw.
 async function handleFeedbackCreate(req, res) {
-  if (!feedbackOriginOk(req)) return sendFeedback(req, res, 403, { error: "bad_origin" });
-  const ip = clientIp(req);
-  if (feedbackRateLimited(ip)) return sendFeedback(req, res, 429, { error: "rate_limited" });
-  let raw;
   try {
-    raw = await readBodyCapped(req, FEEDBACK_MAX_BODY);
+    if (!feedbackOriginOk(req)) return sendFeedback(req, res, 403, { error: "bad_origin" });
+    const ip = clientIp(req);
+    if (feedbackRateLimited(ip)) return sendFeedback(req, res, 429, { error: "rate_limited" });
+    let raw;
+    try {
+      raw = await readBodyCapped(req, FEEDBACK_MAX_BODY);
+    } catch (err) {
+      // Answered here, not by the top-level catch, so the 413 keeps the
+      // feedback CORS headers instead of the board routes' wildcard.
+      if (err && err.message === "too_large") return sendFeedback(req, res, 413, { error: "too_large" });
+      throw err;
+    }
+    let body;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      return sendFeedback(req, res, 400, { error: "bad_json" });
+    }
+    const note = String((body && body.note) || "").trim().slice(0, FEEDBACK_NOTE_MAX);
+    if (!note) return sendFeedback(req, res, 400, { error: "missing_note" });
+    const shot = feedbackScreenshot(body && body.screenshot);
+    if (shot === "bad") return sendFeedback(req, res, 400, { error: "bad_screenshot" });
+    const id = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+    let screenshotPath = null;
+    if (shot) screenshotPath = await feedbackPutScreenshot(id, shot);
+    const filing = {
+      id,
+      at: new Date().toISOString(),
+      note,
+      page: String((body && body.page) || "").trim().slice(0, FEEDBACK_PAGE_MAX),
+      processed: false,
+    };
+    const theme = String((body && body.theme) || "").trim().slice(0, FEEDBACK_THEME_MAX);
+    if (theme) filing.theme = theme;
+    const viewport = feedbackViewport(body && body.viewport);
+    if (viewport !== undefined) filing.viewport = viewport;
+    if (screenshotPath) filing.screenshot = screenshotPath;
+    await enqueueWrite("feedback:" + id, () => feedbackPut(id, filing));
+    return sendFeedback(req, res, 201, { ok: true, id });
   } catch (err) {
-    // Answered here, not by the top-level catch, so the 413 keeps the
-    // feedback CORS headers instead of the board routes' wildcard.
-    if (err && err.message === "too_large") return sendFeedback(req, res, 413, { error: "too_large" });
-    throw err;
+    console.error(err);
+    return sendFeedback(req, res, 500, { error: "store_failed" });
   }
-  let body;
-  try {
-    body = JSON.parse(raw);
-  } catch {
-    return sendFeedback(req, res, 400, { error: "bad_json" });
-  }
-  const note = String((body && body.note) || "").trim().slice(0, FEEDBACK_NOTE_MAX);
-  if (!note) return sendFeedback(req, res, 400, { error: "missing_note" });
-  const shot = feedbackScreenshot(body && body.screenshot);
-  if (shot === "bad") return sendFeedback(req, res, 400, { error: "bad_screenshot" });
-  const id = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
-  let screenshotPath = null;
-  if (shot) screenshotPath = await feedbackPutScreenshot(id, shot);
-  const filing = {
-    id,
-    at: new Date().toISOString(),
-    note,
-    page: String((body && body.page) || "").trim().slice(0, FEEDBACK_PAGE_MAX),
-    processed: false,
-  };
-  const theme = String((body && body.theme) || "").trim().slice(0, FEEDBACK_THEME_MAX);
-  if (theme) filing.theme = theme;
-  const viewport = feedbackViewport(body && body.viewport);
-  if (viewport !== undefined) filing.viewport = viewport;
-  if (screenshotPath) filing.screenshot = screenshotPath;
-  await enqueueWrite("feedback:" + id, () => feedbackPut(id, filing));
-  return sendFeedback(req, res, 201, { ok: true, id });
 }
 
 // GET /v1/feedback: operator list of unacked filings, same shape and
-// same key gate as GET /v1/requests.
+// same key gate as GET /v1/requests. Wrapped like create: a store
+// read failure is a 500 store_failed, never an escaping throw.
 async function handleFeedbackList(req, res) {
-  if (!BRIDGE_KEY) return send(res, 503, { error: "bridge_not_configured" });
-  if (!bridgeAuthed(req)) return send(res, 401, { error: "bad_bridge_key" });
-  const ids = await feedbackListIds();
-  const pending = [];
-  for (const id of ids) {
-    if (pending.length >= FEEDBACK_LIST_CAP) break;
-    const filing = await feedbackGet(id);
-    if (filing && !filing.processed) pending.push(filing);
+  try {
+    if (!BRIDGE_KEY) return send(res, 503, { error: "bridge_not_configured" });
+    if (!bridgeAuthed(req)) return send(res, 401, { error: "bad_bridge_key" });
+    const ids = await feedbackListIds();
+    const pending = [];
+    for (const id of ids) {
+      if (pending.length >= FEEDBACK_LIST_CAP) break;
+      const filing = await feedbackGet(id);
+      if (filing && !filing.processed) pending.push(filing);
+    }
+    return send(res, 200, { ok: true, feedback: pending });
+  } catch (err) {
+    console.error(err);
+    return send(res, 500, { error: "store_failed" });
   }
-  return send(res, 200, { ok: true, feedback: pending });
 }
 
 // POST /v1/feedback/ack: mark one filing processed. Only the metadata
 // file is rewritten; the screenshot file is left exactly as stored.
+// Wrapped like create: a store failure is a 500 store_failed, never
+// an escaping throw (the ack's write rides enqueueWrite, whose own
+// rejection hygiene is handled in enqueueWrite itself).
 async function handleFeedbackAck(req, res) {
-  if (!BRIDGE_KEY) return send(res, 503, { error: "bridge_not_configured" });
-  if (!bridgeAuthed(req)) return send(res, 401, { error: "bad_bridge_key" });
-  const raw = await readBody(req);
-  let body;
   try {
-    body = JSON.parse(raw);
-  } catch {
-    return send(res, 400, { error: "bad_json" });
+    if (!BRIDGE_KEY) return send(res, 503, { error: "bridge_not_configured" });
+    if (!bridgeAuthed(req)) return send(res, 401, { error: "bad_bridge_key" });
+    const raw = await readBody(req);
+    let body;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      return send(res, 400, { error: "bad_json" });
+    }
+    const id = body && body.id;
+    if (!bridgeIdValid(id)) return send(res, 400, { error: "bad_id" });
+    const outcome = await enqueueWrite("feedback:" + id, async () => {
+      const filing = await feedbackGet(id);
+      if (!filing) return { status: 404, body: { error: "no_such_filing" } };
+      filing.processed = true;
+      filing.processedAt = new Date().toISOString();
+      await feedbackPut(id, filing);
+      return { status: 200, body: { ok: true } };
+    });
+    return send(res, outcome.status, outcome.body);
+  } catch (err) {
+    if (err && err.message === "too_large") return send(res, 413, { error: "too_large" });
+    console.error(err);
+    return send(res, 500, { error: "store_failed" });
   }
-  const id = body && body.id;
-  if (!bridgeIdValid(id)) return send(res, 400, { error: "bad_id" });
-  const outcome = await enqueueWrite("feedback:" + id, async () => {
-    const filing = await feedbackGet(id);
-    if (!filing) return { status: 404, body: { error: "no_such_filing" } };
-    filing.processed = true;
-    filing.processedAt = new Date().toISOString();
-    await feedbackPut(id, filing);
-    return { status: 200, body: { ok: true } };
-  });
-  return send(res, outcome.status, outcome.body);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -915,9 +953,12 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === "/v1/request" && req.method === "POST") return handleBridgeCreate(req, res);
     if (url.pathname === "/v1/requests" && req.method === "GET") return handleBridgeList(req, res);
     if (url.pathname === "/v1/requests/ack" && req.method === "POST") return handleBridgeAck(req, res);
-    if (url.pathname === "/v1/feedback" && req.method === "POST") return handleFeedbackCreate(req, res);
-    if (url.pathname === "/v1/feedback" && req.method === "GET") return handleFeedbackList(req, res);
-    if (url.pathname === "/v1/feedback/ack" && req.method === "POST") return handleFeedbackAck(req, res);
+    // The feedback handlers are awaited, unlike the older routes, so
+    // even a rejection that somehow escapes their own try/catch lands
+    // in this router's catch instead of crashing the process.
+    if (url.pathname === "/v1/feedback" && req.method === "POST") return await handleFeedbackCreate(req, res);
+    if (url.pathname === "/v1/feedback" && req.method === "GET") return await handleFeedbackList(req, res);
+    if (url.pathname === "/v1/feedback/ack" && req.method === "POST") return await handleFeedbackAck(req, res);
     if (url.pathname !== "/v1/board") return send(res, 404, { error: "not_found" });
 
     const ip = clientIp(req);
