@@ -8,6 +8,10 @@ import path from "node:path";
 // the server only ever stores sha256(code) as the board key, never the code.
 // Store: GitHub Contents API (private repo, one JSON file per board) when
 // GH_TOKEN is set; otherwise a local data directory (dev / fallback).
+// Parts: board sync (/v1/board), calendar feed proxy (/v1/feed), tester
+// leads (/v1/lead), intake bridge (/v1/request, /v1/requests,
+// /v1/requests/ack), dev-site feedback (/v1/feedback, /v1/feedback/ack).
+// Run: node server.js   Test: npm test (node test.js).
 
 const PORT = process.env.PORT || 10000;
 const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), "data");
@@ -511,16 +515,409 @@ async function handleBridgeAck(req, res) {
   return send(res, outcome.status, outcome.body);
 }
 
+// ---------- feedback ----------
+// The feedback widget lives on the dev site (dev.mothering.app). A
+// tester writes a note, optionally with a screenshot, and the filing
+// lands in the same private store as boards, leads, and bridge filings
+// so Luna's sweep can pick it up, triage it, and ack it. The posting
+// browser holds no bridge key (it is a public page), so the POST route
+// is defended instead by an exact-origin check, strict field limits, a
+// tight per-IP rate limit, and a body cap. The list and ack routes are
+// operator-only and reuse the bridge key with the same 503 behavior
+// while it is unset.
+const FEEDBACK_ORIGIN = "https://dev.mothering.app";
+const FEEDBACK_MAX_BODY = 2 * 1024 * 1024; // 2 MB: note JSON plus one base64 screenshot
+const FEEDBACK_NOTE_MAX = 2000;
+const FEEDBACK_PAGE_MAX = 200;
+const FEEDBACK_THEME_MAX = 80;
+const FEEDBACK_VIEWPORT_MAX = 80;
+const FEEDBACK_RATE_MAX = 10; // filings per window per IP
+const FEEDBACK_RATE_WINDOW = 10 * 60 * 1000; // 10 minutes
+const FEEDBACK_LIST_CAP = 50; // mirrors BRIDGE_LIST_CAP
+// The Contents API refuses a single-file PUT whose content is over
+// 1 MB, so screenshots up to that size ride the Contents API like every
+// other store write here. A decoded screenshot between 1 MB and the
+// 100 MB blob ceiling goes through the Git blobs/trees API instead:
+// create a blob, point a one-entry tree at it, commit, move the ref.
+// Local-store filings have no size split at all; the file just lands
+// on disk next to the metadata.
+const GH_CONTENTS_PUT_MAX = 1024 * 1024; // 1 MB Contents API single-file PUT limit
+const GH_BLOB_MAX = 100 * 1024 * 1024; // 100 MB GitHub git blob ceiling
+
+// The caller's page must be on the dev site. Origin is an exact match;
+// Referer may carry a path, so only its origin part is compared.
+function feedbackOriginOk(req) {
+  const origin = req.headers.origin;
+  if (origin) return origin === FEEDBACK_ORIGIN;
+  const referer = req.headers.referer;
+  if (referer) {
+    try {
+      return new URL(referer).origin === FEEDBACK_ORIGIN;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+// Body reader with a caller-chosen cap. readBody above is sized for
+// board docs; feedback bodies carry a base64 screenshot, so they get
+// their own limit. Same drain-then-413 behavior as readBody.
+function readBodyCapped(req, cap) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let overflow = false;
+    const chunks = [];
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > cap) {
+        overflow = true; // keep draining so the 413 can be sent cleanly
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => {
+      if (overflow) reject(new Error("too_large"));
+      else resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    req.on("error", reject);
+  });
+}
+
+// Feedback gets its own small bucket, separate from the general rate
+// limit: a public unauthenticated route should be far stingier than the
+// family-code routes. Counts only filings that passed the origin check.
+const feedbackHits = new Map(); // ip -> [timestamps]
+function feedbackRateLimited(ip) {
+  const now = Date.now();
+  if (feedbackHits.size > 5000) {
+    for (const [k, v] of feedbackHits) {
+      if (!v.some((t) => now - t < FEEDBACK_RATE_WINDOW)) feedbackHits.delete(k);
+    }
+  }
+  const arr = (feedbackHits.get(ip) || []).filter((t) => now - t < FEEDBACK_RATE_WINDOW);
+  arr.push(now);
+  feedbackHits.set(ip, arr);
+  return arr.length > FEEDBACK_RATE_MAX;
+}
+
+// Validate and decode the optional screenshot. Only a jpeg data URL is
+// accepted; anything else is a 400, never a silent drop, so the widget
+// can tell the tester the shot did not attach. Returns null when no
+// screenshot was sent, a Buffer when one was, or the string "bad" when
+// one was sent but is not a well-formed jpeg data URL.
+function feedbackScreenshot(raw) {
+  if (raw === undefined || raw === null || raw === "") return null;
+  if (typeof raw !== "string") return "bad";
+  const m = raw.match(/^data:image\/jpeg;base64,([A-Za-z0-9+/=\s]+)$/);
+  if (!m) return "bad";
+  const buf = Buffer.from(m[1], "base64");
+  if (buf.length === 0) return "bad";
+  return buf;
+}
+
+// One GitHub REST call against the repo root (not the Contents API
+// paths ghRequest builds). Used only by the large-screenshot route.
+async function ghRepoRequest(method, urlPath, body) {
+  return fetch(`${GH_API}/repos/${GH_REPO}/${urlPath}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${GH_TOKEN}`,
+      Accept: "application/vnd.github+json",
+      "Content-Type": "application/json",
+      "User-Agent": "wright-board-sync",
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+}
+
+// Store one binary file in the data repo at repoPath. Small files use
+// the Contents API, matching every other write in this service; files
+// over its 1 MB PUT limit go through blobs/trees/commits so a big
+// screenshot is stored whole, never downscaled. Returns the stored
+// path. Throws on any GitHub failure so the filing is not half-saved.
+async function ghPutBinary(repoPath, buf, message) {
+  if (buf.length <= GH_CONTENTS_PUT_MAX) {
+    let sha;
+    const existing = await ghRequest("GET", repoPath);
+    if (existing.status === 200) {
+      const d = await existing.json();
+      sha = d.sha;
+    }
+    const body = { message, content: buf.toString("base64") };
+    if (sha) body.sha = sha;
+    const res = await ghRequest("PUT", repoPath, body);
+    if (res.status !== 200 && res.status !== 201) {
+      const text = await res.text();
+      throw new Error(`github binary put failed ${res.status}: ${text.slice(0, 200)}`);
+    }
+    return repoPath;
+  }
+  if (buf.length > GH_BLOB_MAX) throw new Error("screenshot_too_large_for_store");
+  // Large route: blob, then a tree that adds just this path on top of
+  // the current head tree, then a commit, then move the default branch.
+  const blobRes = await ghRepoRequest("POST", "git/blobs", {
+    content: buf.toString("base64"),
+    encoding: "base64",
+  });
+  if (blobRes.status !== 201) {
+    const text = await blobRes.text();
+    throw new Error(`github blob create failed ${blobRes.status}: ${text.slice(0, 200)}`);
+  }
+  const blob = await blobRes.json();
+  const repoRes = await ghRepoRequest("GET", "");
+  if (repoRes.status !== 200) throw new Error(`github repo read failed ${repoRes.status}`);
+  const repo = await repoRes.json();
+  const branch = repo.default_branch || "main";
+  const refRes = await ghRepoRequest("GET", `git/ref/heads/${branch}`);
+  if (refRes.status !== 200) throw new Error(`github ref read failed ${refRes.status}`);
+  const ref = await refRes.json();
+  const headSha = ref.object.sha;
+  const headCommitRes = await ghRepoRequest("GET", `git/commits/${headSha}`);
+  if (headCommitRes.status !== 200) throw new Error(`github commit read failed ${headCommitRes.status}`);
+  const headCommit = await headCommitRes.json();
+  const treeRes = await ghRepoRequest("POST", "git/trees", {
+    base_tree: headCommit.tree.sha,
+    tree: [{ path: repoPath, mode: "100644", type: "blob", sha: blob.sha }],
+  });
+  if (treeRes.status !== 201) {
+    const text = await treeRes.text();
+    throw new Error(`github tree create failed ${treeRes.status}: ${text.slice(0, 200)}`);
+  }
+  const tree = await treeRes.json();
+  const commitRes = await ghRepoRequest("POST", "git/commits", {
+    message,
+    tree: tree.sha,
+    parents: [headSha],
+  });
+  if (commitRes.status !== 201) {
+    const text = await commitRes.text();
+    throw new Error(`github commit create failed ${commitRes.status}: ${text.slice(0, 200)}`);
+  }
+  const commit = await commitRes.json();
+  const updateRes = await ghRepoRequest("PATCH", `git/refs/heads/${branch}`, { sha: commit.sha });
+  if (updateRes.status !== 200) throw new Error(`github ref update failed ${updateRes.status}`);
+  return repoPath;
+}
+
+// Write a feedback metadata filing, mirroring bridgePut: Contents API
+// in GitHub mode, atomic rename in the local store.
+async function feedbackPut(id, filing) {
+  const payload = JSON.stringify(filing);
+  if (GH_TOKEN && GH_REPO) {
+    let sha;
+    const existing = await ghRequest("GET", `feedback/${id}.json`);
+    if (existing.status === 200) {
+      const d = await existing.json();
+      sha = d.sha;
+    }
+    const body = {
+      message: "feedback filing",
+      content: Buffer.from(payload, "utf8").toString("base64"),
+    };
+    if (sha) body.sha = sha;
+    const res = await ghRequest("PUT", `feedback/${id}.json`, body);
+    if (res.status !== 200 && res.status !== 201) {
+      const text = await res.text();
+      throw new Error(`github feedback put failed ${res.status}: ${text.slice(0, 200)}`);
+    }
+  } else {
+    const dir = path.join(DATA_DIR, "feedback");
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = path.join(dir, `${id}.json.tmp`);
+    fs.writeFileSync(tmp, payload);
+    fs.renameSync(tmp, path.join(dir, `${id}.json`));
+  }
+}
+
+// Read one feedback filing back, mirroring bridgeGet.
+async function feedbackGet(id) {
+  if (GH_TOKEN && GH_REPO) {
+    const res = await ghRequest("GET", `feedback/${id}.json`);
+    if (res.status !== 200) return null;
+    const data = await res.json();
+    if (!data.content) return null;
+    return JSON.parse(Buffer.from(data.content, "base64").toString("utf8"));
+  }
+  const file = path.join(DATA_DIR, "feedback", `${id}.json`);
+  if (!fs.existsSync(file)) return null;
+  return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+// Ids of every stored feedback filing, oldest name first. Mirrors
+// bridgeListIds; screenshot files (.jpg) are skipped by the .json
+// filter, exactly as the bridge list skips nothing but filings.
+async function feedbackListIds() {
+  if (GH_TOKEN && GH_REPO) {
+    const res = await ghRequest("GET", "feedback");
+    if (res.status === 404) return [];
+    if (res.status !== 200) throw new Error(`github feedback list failed ${res.status}`);
+    const entries = await res.json();
+    if (!Array.isArray(entries)) return [];
+    return entries
+      .filter((e) => e && typeof e.name === "string" && e.name.endsWith(".json"))
+      .map((e) => e.name.slice(0, -5))
+      .sort();
+  }
+  const dir = path.join(DATA_DIR, "feedback");
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir)
+    .filter((n) => n.endsWith(".json"))
+    .map((n) => n.slice(0, -5))
+    .sort();
+}
+
+// Store a decoded screenshot as its own .jpg file beside the metadata.
+// The screenshot is a separate file on purpose: the metadata list read
+// stays small, and acking a filing never touches the image.
+async function feedbackPutScreenshot(id, buf) {
+  const repoPath = `feedback/${id}.jpg`;
+  if (GH_TOKEN && GH_REPO) {
+    return ghPutBinary(repoPath, buf, "feedback screenshot");
+  }
+  const dir = path.join(DATA_DIR, "feedback");
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `${id}.jpg.tmp`);
+  fs.writeFileSync(tmp, buf);
+  fs.renameSync(tmp, path.join(dir, `${id}.jpg`));
+  return repoPath;
+}
+
+// Normalize the optional viewport field: an object with numeric width
+// and height is kept as numbers, a short string is kept as-is, anything
+// else is dropped rather than stored raw.
+function feedbackViewport(raw) {
+  if (raw && typeof raw === "object") {
+    const w = Number(raw.width);
+    const h = Number(raw.height);
+    if (Number.isFinite(w) && Number.isFinite(h)) return { width: w, height: h };
+    return undefined;
+  }
+  if (typeof raw === "string" && raw.trim()) return raw.trim().slice(0, FEEDBACK_VIEWPORT_MAX);
+  return undefined;
+}
+
+// Feedback responses carry CORS headers scoped to the dev site only.
+// send() above opens the board routes to any origin because the family
+// code is the credential there; on this public route the origin is part
+// of the defense, so the allow-origin header names exactly one origin
+// and is only sent when the caller actually came from it.
+function sendFeedback(req, res, status, obj) {
+  const body = JSON.stringify(obj);
+  const headers = {
+    "Content-Type": "application/json",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    Vary: "Origin",
+  };
+  if (feedbackOriginOk(req)) headers["Access-Control-Allow-Origin"] = FEEDBACK_ORIGIN;
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
+// POST /v1/feedback: public, origin-gated. The screenshot is stored
+// first so a filing never points at an image that failed to save.
+async function handleFeedbackCreate(req, res) {
+  if (!feedbackOriginOk(req)) return sendFeedback(req, res, 403, { error: "bad_origin" });
+  const ip = clientIp(req);
+  if (feedbackRateLimited(ip)) return sendFeedback(req, res, 429, { error: "rate_limited" });
+  let raw;
+  try {
+    raw = await readBodyCapped(req, FEEDBACK_MAX_BODY);
+  } catch (err) {
+    // Answered here, not by the top-level catch, so the 413 keeps the
+    // feedback CORS headers instead of the board routes' wildcard.
+    if (err && err.message === "too_large") return sendFeedback(req, res, 413, { error: "too_large" });
+    throw err;
+  }
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    return sendFeedback(req, res, 400, { error: "bad_json" });
+  }
+  const note = String((body && body.note) || "").trim().slice(0, FEEDBACK_NOTE_MAX);
+  if (!note) return sendFeedback(req, res, 400, { error: "missing_note" });
+  const shot = feedbackScreenshot(body && body.screenshot);
+  if (shot === "bad") return sendFeedback(req, res, 400, { error: "bad_screenshot" });
+  const id = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  let screenshotPath = null;
+  if (shot) screenshotPath = await feedbackPutScreenshot(id, shot);
+  const filing = {
+    id,
+    at: new Date().toISOString(),
+    note,
+    page: String((body && body.page) || "").trim().slice(0, FEEDBACK_PAGE_MAX),
+    processed: false,
+  };
+  const theme = String((body && body.theme) || "").trim().slice(0, FEEDBACK_THEME_MAX);
+  if (theme) filing.theme = theme;
+  const viewport = feedbackViewport(body && body.viewport);
+  if (viewport !== undefined) filing.viewport = viewport;
+  if (screenshotPath) filing.screenshot = screenshotPath;
+  await enqueueWrite("feedback:" + id, () => feedbackPut(id, filing));
+  return sendFeedback(req, res, 201, { ok: true, id });
+}
+
+// GET /v1/feedback: operator list of unacked filings, same shape and
+// same key gate as GET /v1/requests.
+async function handleFeedbackList(req, res) {
+  if (!BRIDGE_KEY) return send(res, 503, { error: "bridge_not_configured" });
+  if (!bridgeAuthed(req)) return send(res, 401, { error: "bad_bridge_key" });
+  const ids = await feedbackListIds();
+  const pending = [];
+  for (const id of ids) {
+    if (pending.length >= FEEDBACK_LIST_CAP) break;
+    const filing = await feedbackGet(id);
+    if (filing && !filing.processed) pending.push(filing);
+  }
+  return send(res, 200, { ok: true, feedback: pending });
+}
+
+// POST /v1/feedback/ack: mark one filing processed. Only the metadata
+// file is rewritten; the screenshot file is left exactly as stored.
+async function handleFeedbackAck(req, res) {
+  if (!BRIDGE_KEY) return send(res, 503, { error: "bridge_not_configured" });
+  if (!bridgeAuthed(req)) return send(res, 401, { error: "bad_bridge_key" });
+  const raw = await readBody(req);
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    return send(res, 400, { error: "bad_json" });
+  }
+  const id = body && body.id;
+  if (!bridgeIdValid(id)) return send(res, 400, { error: "bad_id" });
+  const outcome = await enqueueWrite("feedback:" + id, async () => {
+    const filing = await feedbackGet(id);
+    if (!filing) return { status: 404, body: { error: "no_such_filing" } };
+    filing.processed = true;
+    filing.processedAt = new Date().toISOString();
+    await feedbackPut(id, filing);
+    return { status: 200, body: { ok: true } };
+  });
+  return send(res, outcome.status, outcome.body);
+}
+
 const server = http.createServer(async (req, res) => {
   try {
-    if (req.method === "OPTIONS") return send(res, 204, {});
     const url = new URL(req.url, "http://localhost");
+    // The feedback preflight gets the scoped CORS answer, not the
+    // wildcard one the board routes use; every other OPTIONS keeps the
+    // long-standing generic reply.
+    if (req.method === "OPTIONS" && url.pathname === "/v1/feedback")
+      return sendFeedback(req, res, 204, {});
+    if (req.method === "OPTIONS") return send(res, 204, {});
     if (url.pathname === "/health") return send(res, 200, { ok: true });
     if (url.pathname === "/v1/feed" && req.method === "GET") return handleFeed(req, res, url);
     if (url.pathname === "/v1/lead" && req.method === "POST") return handleLead(req, res);
     if (url.pathname === "/v1/request" && req.method === "POST") return handleBridgeCreate(req, res);
     if (url.pathname === "/v1/requests" && req.method === "GET") return handleBridgeList(req, res);
     if (url.pathname === "/v1/requests/ack" && req.method === "POST") return handleBridgeAck(req, res);
+    if (url.pathname === "/v1/feedback" && req.method === "POST") return handleFeedbackCreate(req, res);
+    if (url.pathname === "/v1/feedback" && req.method === "GET") return handleFeedbackList(req, res);
+    if (url.pathname === "/v1/feedback/ack" && req.method === "POST") return handleFeedbackAck(req, res);
     if (url.pathname !== "/v1/board") return send(res, 404, { error: "not_found" });
 
     const ip = clientIp(req);
