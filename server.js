@@ -9,7 +9,8 @@ import path from "node:path";
 // Store: GitHub Contents API (private repo, one JSON file per board) when
 // GH_TOKEN is set; otherwise a local data directory (dev / fallback).
 // Parts: board sync (/v1/board), calendar feed proxy (/v1/feed), tester
-// leads (/v1/lead), intake bridge (/v1/request, /v1/requests,
+// leads (/v1/lead), trial reminders (/v1/remind), intake bridge
+// (/v1/request, /v1/requests,
 // /v1/requests/ack), dev-site feedback (/v1/feedback, /v1/feedback/ack).
 // Run: node server.js   Test: npm test (node test.js).
 
@@ -348,6 +349,58 @@ async function handleLead(req, res) {
   };
   const key = boardKey(email);
   await enqueueWrite("lead:" + key, () => leadPut(key, lead));
+  return send(res, 200, { ok: true });
+}
+
+// ---------- trial reminders ----------
+// The landing page's "Almost ready" dialog offers an email reminder for
+// when trials open. A visitor posts just an email (no family code exists
+// yet), stored one file per signup under remind/, keyed by sha256(email),
+// in the same private store as boards and leads.
+async function remindPut(key, entry) {
+  const payload = JSON.stringify(entry);
+  if (GH_TOKEN && GH_REPO) {
+    let sha;
+    const existing = await ghRequest("GET", `remind/${key}.json`);
+    if (existing.status === 200) {
+      const d = await existing.json();
+      sha = d.sha;
+    }
+    const body = {
+      message: "trial reminder",
+      content: Buffer.from(payload, "utf8").toString("base64"),
+    };
+    if (sha) body.sha = sha;
+    const res = await ghRequest("PUT", `remind/${key}.json`, body);
+    if (res.status !== 200 && res.status !== 201) {
+      const text = await res.text();
+      throw new Error(`github remind put failed ${res.status}: ${text.slice(0, 200)}`);
+    }
+  } else {
+    const dir = path.join(DATA_DIR, "remind");
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = path.join(dir, `${key}.json.tmp`);
+    fs.writeFileSync(tmp, payload);
+    fs.renameSync(tmp, path.join(dir, `${key}.json`));
+  }
+}
+
+async function handleRemind(req, res) {
+  const ip = clientIp(req);
+  if (rateLimited(ip)) return send(res, 429, { error: "rate_limited" });
+  const raw = await readBody(req);
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    return send(res, 400, { error: "bad_json" });
+  }
+  const email = String((body && body.email) || "").trim().toLowerCase();
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email))
+    return send(res, 400, { error: "bad_email" });
+  const entry = { email, at: new Date().toISOString() };
+  const key = boardKey(email);
+  await enqueueWrite("remind:" + key, () => remindPut(key, entry));
   return send(res, 200, { ok: true });
 }
 
@@ -950,6 +1003,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === "/health") return send(res, 200, { ok: true });
     if (url.pathname === "/v1/feed" && req.method === "GET") return handleFeed(req, res, url);
     if (url.pathname === "/v1/lead" && req.method === "POST") return handleLead(req, res);
+    if (url.pathname === "/v1/remind" && req.method === "POST") return handleRemind(req, res);
     if (url.pathname === "/v1/request" && req.method === "POST") return handleBridgeCreate(req, res);
     if (url.pathname === "/v1/requests" && req.method === "GET") return handleBridgeList(req, res);
     if (url.pathname === "/v1/requests/ack" && req.method === "POST") return handleBridgeAck(req, res);
