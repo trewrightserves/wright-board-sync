@@ -398,7 +398,15 @@ async function handleRemind(req, res) {
   const email = String((body && body.email) || "").trim().toLowerCase();
   if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email))
     return send(res, 400, { error: "bad_email" });
+  // Optional attribution: an affiliate code from the link (?ref=) or a name
+  // the visitor typed into "Who referred you?". Plain text, capped, never
+  // required; it rides along so the signup can be credited later.
+  const referrer = String((body && body.referrer) || "")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .trim()
+    .slice(0, 80);
   const entry = { email, at: new Date().toISOString() };
+  if (referrer) entry.referrer = referrer;
   const key = boardKey(email);
   await enqueueWrite("remind:" + key, () => remindPut(key, entry));
   return send(res, 200, { ok: true });
